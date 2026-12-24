@@ -54,13 +54,13 @@ class FakeConnection {
       .toList();
 }
 
-void triggerEvent(
+Future<void> triggerEvent(
   NotificationChannel channel,
   WebSocketConnection connection,
   String eventName,
   dynamic payload,
 ) {
-  EventCaller(channel.eventBook).triggerEvent(
+  return EventCaller(channel.eventBook).triggerEvent(
     EventContext(EventData(eventName, payload, {}), connection),
   );
 }
@@ -382,6 +382,108 @@ void main() {
       expect(channel.connectionsCount, 0);
       expect(channel.channels, isEmpty);
       expect(channel.notify('*all*', 'z'), 0);
+    });
+
+    test('replacing a connection with the same id clears old subscriptions',
+        () {
+      final replacement = FakeConnection('first');
+      channel.subscribe(first.connection, 'news');
+      channel.subscribe(first.connection, 'old-only');
+      expect(channel.channels, {'news', 'old-only'});
+
+      channel.addConnection(replacement.connection);
+
+      expect(channel.connectionsCount, 1);
+      expect(channel.channels, isEmpty);
+      expect(channel.notify('news', 'gone'), 0);
+      expect(channel.notify('old-only', 'gone'), 0);
+      expect(first.notificationMessages, isEmpty);
+      expect(replacement.notificationMessages, isEmpty);
+
+      expect(channel.notify('*all*', 'hello'), 1);
+      expect(first.notificationMessages, isEmpty);
+      expect(replacement.notificationMessages, hasLength(1));
+      expectMessage(
+        replacement.notificationMessages.single,
+        channel: '*all*',
+        payload: 'hello',
+      );
+    });
+
+    test('late cleanup of a replaced connection does not remove the new one',
+        () {
+      final replacement = FakeConnection('first');
+      channel.subscribe(first.connection, 'news');
+      channel.addConnection(replacement.connection);
+      channel.subscribe(replacement.connection, 'news');
+      channel.subscribe(replacement.connection, 'alerts');
+      expect(channel.channels, {'news', 'alerts'});
+
+      channel.removeConnection(first.connection);
+
+      expect(channel.connectionsCount, 1);
+      expect(channel.channels, {'news', 'alerts'});
+      expect(channel.notify('news', 'still'), 1);
+      expect(replacement.notificationMessages, hasLength(1));
+      expectMessage(
+        replacement.notificationMessages.single,
+        channel: 'news',
+        payload: 'still',
+      );
+      expect(first.notificationMessages, isEmpty);
+
+      // A stale unsubscribe is also ignored.
+      channel.unsubscribe(first.connection, 'news');
+      expect(channel.notify('news', 'still-2'), 1);
+      expect(replacement.notificationMessages, hasLength(2));
+
+      channel.removeConnection(replacement.connection);
+      expect(channel.connectionsCount, 0);
+      expect(channel.channels, isEmpty);
+      expect(channel.notify('*all*', 'nobody'), 0);
+    });
+
+    test('subscribe from a stale replacement instance is ignored', () {
+      final replacement = FakeConnection('first');
+      channel.subscribe(first.connection, 'news');
+      channel.subscribe(first.connection, 'alerts');
+      expect(channel.channels, {'news', 'alerts'});
+
+      // The active connection owns the id, so the other instance is stale and
+      // its subscribe must not replace the active connection or clear its
+      // subscriptions.
+      channel.subscribe(replacement.connection, 'sports');
+
+      expect(channel.connectionsCount, 1);
+      expect(channel.channels, {'news', 'alerts'});
+      expect(channel.notify('sports', 'goal'), 0);
+      expect(replacement.notificationMessages, isEmpty);
+
+      expect(channel.notify('news', 'still'), 1);
+      expect(first.notificationMessages, hasLength(1));
+      expectMessage(
+        first.notificationMessages.single,
+        channel: 'news',
+        payload: 'still',
+      );
+      expect(replacement.notificationMessages, isEmpty);
+
+      // Late cleanup and retries from the stale instance cannot recover the id
+      // or affect the current connection.
+      channel.removeConnection(replacement.connection);
+      channel.subscribe(replacement.connection, 'sports');
+      expect(channel.connectionsCount, 1);
+      expect(channel.channels, {'news', 'alerts'});
+      expect(channel.notify('sports', 'still-gone'), 0);
+
+      expect(channel.notify('alerts', 'still'), 1);
+      expect(first.notificationMessages, hasLength(2));
+      expectMessage(
+        first.notificationMessages.last,
+        channel: 'alerts',
+        payload: 'still',
+      );
+      expect(replacement.notificationMessages, isEmpty);
     });
 
     test('isolates send errors per connection', () {

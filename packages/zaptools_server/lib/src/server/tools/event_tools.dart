@@ -1,5 +1,10 @@
 import 'event_context.dart';
 
+/// Callback invoked for an application event.
+///
+/// Synchronous and asynchronous handlers are both supported; if the callback
+/// returns a [Future], [EventCaller.triggerEvent] awaits it so errors thrown
+/// asynchronously are captured by the caller.
 typedef ContextCallBack = void Function(EventContext context);
 
 class ServerEvent {
@@ -23,9 +28,12 @@ class EventCaller {
 
   EventCaller(this.eventBook);
 
-  void triggerEvent(EventContext context) {
+  Future<void> triggerEvent(EventContext context) async {
     final event = eventBook.getEvent(context.eventData.name);
     if (event == null) return;
-    event.callback(context);
+    final dynamic result = Function.apply(event.callback, [context]);
+    if (result is Future) {
+      await result;
+    }
   }
 }

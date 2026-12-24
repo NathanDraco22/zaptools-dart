@@ -117,20 +117,45 @@ final sent = notifications.notify(
 );
 ```
 
-When `notificationChannel` is passed, `ZapServer` automatically registers each connection in the channel, removes it on disconnect and handles the reserved subscription events. It also accepts an optional connection id from the `?id=` query parameter, so clients can connect to `ws://localhost:8000/notifications?id=my-connection`. If you omit `notificationChannel`, `ZapServer` behaves exactly as before.
+When `notificationChannel` is passed, `ZapServer` automatically registers each connection in the channel, removes it on disconnect and handles the reserved subscription events. Normal events are still dispatched to `app.onEvent(...)` handlers, which can respond through `NotificationChannel.notify(...)`:
 
-`dart:io` based frameworks can use `IONotificationConnector` instead of `IOConnector`:
+```dart
+app.onEvent('chat', (context) {
+  notifications.notify(
+    'news',
+    {'echo': context.payload['text']},
+    headers: {'reply': '1'},
+  );
+});
+```
+
+It also accepts an optional connection id from the `?id=` query parameter, so clients can connect to `ws://localhost:8000/notifications?id=my-connection`. If you omit `notificationChannel`, `ZapServer` behaves exactly as before.
+
+`NotificationChannel` connections are keyed by id. Registering a new connection with an id that is still registered replaces the old instance and clears the old subscriptions so the new connection does not inherit them; late cleanup or stale `subscribe`/`unsubscribe`/`removeConnection` calls from a replaced connection are ignored and do not replace the active connection, remove its subscriptions, or affect deliveries.
+
+`dart:io` based frameworks can use `IONotificationConnector` instead of `IOConnector`. Pass an optional `EventRegister` to handle normal events sent over the notification websocket, while the notification channel keeps handling subscriptions and internal status events:
 
 ```dart
 final notifications = NotificationChannel();
+final register = EventRegister();
+
+register.onEvent('chat', (context) {
+  final text = context.payload['text'];
+  final trace = context.headers['trace'];
+  notifications.notify('news', {'echo': text}, headers: {'trace': trace});
+});
 
 Future<void> handleNotifications(HttpRequest request) async {
-  final connector = IONotificationConnector(request, notifications);
+  final connector = IONotificationConnector(
+    request,
+    notifications,
+    eventRegister: register,
+  );
   await connector.start();
 }
 ```
 
-The server automatically sends a `status` notification with `connected` when a connection is registered and ready to receive subscriptions, and another with `error` (carrying the error as `payload`) when an application event handler throws. Disconnection status (`disconnected`) is synthesized by the client. These statuses are sent through `__zap_notification` using the `NotificationEvent` wire format.
+The server automatically sends a `status` notification with `connected` when a connection is registered and ready to receive subscriptions, and another with `error` (carrying the error as `payload`) when an application event handler throws. Application handlers may be synchronous or `async`; returned `Future`s are awaited, so errors thrown asynchronously are captured, logged and reported as `status: error` while the connection stays usable. When an `EventRegister` is passed to `IONotificationConnector`, it also receives lifecycle events: `onConnected` (`connected`) when the connection is established, `onDisconnected` (`disconnected`) when it closes, and `onError` (`error`) when a handler fails or a socket error occurs. `IONotificationConnector.close()` follows the same cleanup path as a socket close: it removes the connection and dispatches `disconnected` exactly once to `eventRegister` (calling it after `onDone` or multiple times does not duplicate the event), with user handlers queued so they do not overlap. The same handler failure reporting is used by `ZapServer(notificationChannel: ...)`, which also invokes `app.onError` when an application handler throws. Disconnection status (`disconnected`) is synthesized by the client. These statuses are sent through `__zap_notification` using the `NotificationEvent` wire format.
 
 Clients subscribe and unsubscribe by sending the reserved protocol events (normally handled by `ZapNotificationClient`):
 

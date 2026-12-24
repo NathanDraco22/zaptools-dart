@@ -29,8 +29,13 @@ class TestClient {
     return jsonDecode(raw as String) as Map<String, dynamic>;
   }
 
-  void send(String eventName, dynamic payload) {
-    webSocket.add(jsonEncode({'eventName': eventName, 'payload': payload}));
+  void send(String eventName, dynamic payload,
+      {Map<String, dynamic>? headers}) {
+    webSocket.add(jsonEncode({
+      'eventName': eventName,
+      'payload': payload,
+      if (headers != null) 'headers': headers,
+    }));
   }
 
   Future<void> close() => webSocket.close();
@@ -336,6 +341,43 @@ void main() {
       await expectNextMessage(c1, channel: '*all*', payload: 'all-3');
     });
 
+    test('replacing a connection with the same id keeps the new one isolated',
+        () async {
+      final oldClient = await connectClient(id: 'same-id');
+      await subscribe(oldClient, {'channel': 'news'});
+      expect(channel.channels, {'news'});
+
+      final newClient = await connectClient(id: 'same-id');
+      expect(connectedIds.where((id) => id == 'same-id').length, 2);
+      expect(channel.connectionsCount, 1);
+      expect(channel.channels, isEmpty);
+      expect(channel.notify('news', 'gone'), 0);
+
+      expect(channel.notify('*all*', 'hello'), 1);
+      await expectNextMessage(newClient, channel: '*all*', payload: 'hello');
+
+      await subscribe(newClient, {'channel': 'news'});
+      expect(channel.channels, {'news'});
+
+      // A stale subscribe from the replaced connection is ignored and does
+      // not alter the current connection's subscriptions.
+      await subscribe(oldClient, {'channel': 'sports'});
+      expect(channel.channels, {'news'});
+      expect(channel.notify('sports', 'stale'), 0);
+
+      // Closing the replaced client must not remove the new connection or its
+      // subscriptions.
+      final disconnected = Completer<void>();
+      disconnectedWaiters['same-id'] = disconnected;
+      await oldClient.close();
+      await disconnected.future.timeout(const Duration(seconds: 2));
+
+      expect(channel.connectionsCount, 1);
+      expect(channel.channels, {'news'});
+      expect(channel.notify('news', 'still'), 1);
+      await expectNextMessage(newClient, channel: 'news', payload: 'still');
+    });
+
     test('sends error status when an application handler throws', () async {
       final client = await connectClient();
 
@@ -349,6 +391,37 @@ void main() {
       expect(payload['headers'], <String, dynamic>{});
       expect(payload['payload'], contains('explode'));
       expect(payload['payload'], contains('handler exploded'));
+
+      expect(channel.notify('*all*', 'still alive'), 1);
+      await expectNextMessage(client, channel: '*all*', payload: 'still alive');
+    });
+
+    test(
+        'sends error status and invokes user onError for an async handler throw',
+        () async {
+      final errorContexts = <EventContext>[];
+      app.onError((context) {
+        errorContexts.add(context);
+      });
+      app.onEvent('explode_async', (context) async {
+        await Future<void>.delayed(Duration.zero);
+        throw StateError('async handler exploded');
+      });
+      final client = await connectClient();
+
+      client.send('explode_async', {'detail': 'x'});
+      final event = await client.nextEvent();
+      expect(event['eventName'], notificationEvent);
+      final payload = event['payload'] as Map<String, dynamic>;
+      expect(payload['type'], 'status');
+      expect(payload['status'], 'error');
+      expect(payload['payload'], contains('explode_async'));
+      expect(payload['payload'], contains('async handler exploded'));
+
+      await waitFor(() => errorContexts.length == 1);
+      expect(errorContexts.single.eventName, 'error');
+      expect(errorContexts.single.payload, contains('explode_async'));
+      expect(errorContexts.single.payload, contains('async handler exploded'));
 
       expect(channel.notify('*all*', 'still alive'), 1);
       await expectNextMessage(client, channel: '*all*', payload: 'still alive');
@@ -370,10 +443,38 @@ void main() {
       expect(channel.notify('news', 'ok'), 1);
       await expectNextMessage(client, channel: 'news', payload: 'ok');
     });
+
+    test('dispatches normal events to app handlers that can notify the channel',
+        () async {
+      final handled = Completer<EventContext>();
+      app.onEvent('chat', (context) {
+        channel.notify(
+          'news',
+          {'echo': context.payload['text']},
+          headers: {'reply': '1'},
+        );
+        handled.complete(context);
+      });
+      final client = await connectClient();
+      await subscribe(client, {'channel': 'news'});
+
+      client.send('chat', {'text': 'hola'}, headers: {'trace': '1'});
+      final context = await handled.future.timeout(const Duration(seconds: 2));
+      expect(context.eventName, 'chat');
+      expect(context.payload, {'text': 'hola'});
+      expect(context.headers, {'trace': '1'});
+      await expectNextMessage(
+        client,
+        channel: 'news',
+        payload: {'echo': 'hola'},
+        headers: {'reply': '1'},
+      );
+    });
   });
 
   group('IONotificationConnector e2e', () {
     late NotificationChannel channel;
+    late EventRegister register;
     late HttpServer server;
     late String url;
     String? connectorConnectionId;
@@ -383,6 +484,7 @@ void main() {
 
     setUp(() async {
       channel = NotificationChannel();
+      register = EventRegister();
       connectorConnectionId = null;
       clients.clear();
       connectors.clear();
@@ -399,6 +501,7 @@ void main() {
             channel,
             connectionId: connectorConnectionId,
             idStrategy: strategy,
+            eventRegister: register,
           );
           connectors.add(connector);
           connector.start();
@@ -505,6 +608,239 @@ void main() {
 
       expect(strategies.single.receivedId, isNull);
       expect(channel.connectionsCount, 1);
+    });
+
+    test('eventRegister handles normal events and responds through the channel',
+        () async {
+      final handled = Completer<EventContext>();
+      register.onEvent('chat', (context) {
+        channel.notify(
+          'news',
+          {'echo': context.payload['text']},
+          headers: {'reply': '1'},
+        );
+        handled.complete(context);
+      });
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      client.send(subscribeEvent, {'channel': 'news'});
+      await barrier(client);
+      expect(channel.channels, {'news'});
+
+      client.send('chat', {'text': 'hola'}, headers: {'trace': '1'});
+      final context = await handled.future.timeout(const Duration(seconds: 2));
+      expect(context.eventName, 'chat');
+      expect(context.payload, {'text': 'hola'});
+      expect(context.headers, {'trace': '1'});
+      expect(context.connection.id, isNotEmpty);
+
+      await expectNextMessage(
+        client,
+        channel: 'news',
+        payload: {'echo': 'hola'},
+        headers: {'reply': '1'},
+      );
+    });
+
+    test('reserved subscription events are not exposed to eventRegister',
+        () async {
+      var subscribeCalls = 0;
+      var unsubscribeCalls = 0;
+      register.onEvent(subscribeEvent, (context) {
+        subscribeCalls++;
+      });
+      register.onEvent(unsubscribeEvent, (context) {
+        unsubscribeCalls++;
+      });
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      client.send(subscribeEvent, {'channel': 'news'});
+      await barrier(client);
+      expect(channel.channels, {'news'});
+      expect(subscribeCalls, 0);
+
+      client.send(unsubscribeEvent, {'channel': 'news'});
+      await barrier(client);
+      expect(channel.channels, isEmpty);
+      expect(unsubscribeCalls, 0);
+    });
+
+    test('sends error status when an eventRegister handler throws', () async {
+      register.onEvent('explode', (context) {
+        throw StateError('handler exploded');
+      });
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      client.send('explode', {'detail': 'x'});
+      final event = await client.nextEvent();
+      expect(event['eventName'], notificationEvent);
+      final payload = event['payload'] as Map<String, dynamic>;
+      expect(payload['type'], 'status');
+      expect(payload['status'], 'error');
+      expect(payload['channel'], isNull);
+      expect(payload['headers'], <String, dynamic>{});
+      expect(payload['payload'], contains('explode'));
+      expect(payload['payload'], contains('handler exploded'));
+
+      // The connection remains usable after the handler error.
+      await barrier(client);
+    });
+
+    test('dispatches connected and disconnected lifecycle to eventRegister',
+        () async {
+      var connectedCalls = 0;
+      var disconnectedCalls = 0;
+      register.onConnected((context) {
+        connectedCalls++;
+      });
+      register.onDisconnected((context) {
+        disconnectedCalls++;
+      });
+
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+      await waitFor(() => connectedCalls == 1);
+      expect(connectedCalls, 1);
+
+      await client.close();
+      await waitFor(() => disconnectedCalls == 1);
+      expect(disconnectedCalls, 1);
+      await waitFor(() => channel.connectionsCount == 0);
+    });
+
+    test(
+        'async handler throw sends error status and dispatches register.onError',
+        () async {
+      var errorCalls = 0;
+      EventContext? errorContext;
+      register.onError((context) {
+        errorCalls++;
+        errorContext = context;
+        throw StateError('error handler failed');
+      });
+      register.onEvent('explode_async', (context) async {
+        await Future<void>.delayed(Duration.zero);
+        throw StateError('async handler exploded');
+      });
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      client.send('explode_async', {'detail': 'x'});
+      final event = await client.nextEvent();
+      expect(event['eventName'], notificationEvent);
+      final payload = event['payload'] as Map<String, dynamic>;
+      expect(payload['type'], 'status');
+      expect(payload['status'], 'error');
+      expect(payload['channel'], isNull);
+      expect(payload['headers'], <String, dynamic>{});
+      expect(payload['payload'], contains('explode_async'));
+      expect(payload['payload'], contains('async handler exploded'));
+
+      await waitFor(() => errorCalls == 1);
+      expect(errorCalls, 1);
+      expect(errorContext?.eventName, 'error');
+      expect(errorContext?.payload, contains('explode_async'));
+      expect(errorContext?.payload, contains('async handler exploded'));
+
+      // The connection remains usable and the throwing error handler is
+      // isolated.
+      await barrier(client);
+    });
+
+    test('connected and disconnected handlers throwing are isolated', () async {
+      register.onConnected((context) async {
+        await Future<void>.delayed(Duration.zero);
+        throw StateError('connected handler failed');
+      });
+      register.onDisconnected((context) {
+        throw StateError('disconnected handler failed');
+      });
+
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+      // The connected handler error is reported as a status error without
+      // breaking the connection.
+      final event = await client.nextEvent();
+      expect(event['eventName'], notificationEvent);
+      final payload = event['payload'] as Map<String, dynamic>;
+      expect(payload['type'], 'status');
+      expect(payload['status'], 'error');
+      expect(payload['payload'], contains('connected'));
+      expect(payload['payload'], contains('connected handler failed'));
+
+      await client.close();
+      await waitFor(() => channel.connectionsCount == 0);
+    });
+
+    test('close dispatches disconnected exactly once to eventRegister',
+        () async {
+      var disconnectedCalls = 0;
+      register.onDisconnected((context) {
+        disconnectedCalls++;
+      });
+
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      connectors.single.close();
+      await waitFor(() => disconnectedCalls == 1);
+      expect(disconnectedCalls, 1);
+      expect(channel.connectionsCount, 0);
+
+      connectors.single.close();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(disconnectedCalls, 1);
+      expect(channel.connectionsCount, 0);
+    });
+
+    test('close after socket onDone does not duplicate disconnected', () async {
+      var disconnectedCalls = 0;
+      register.onDisconnected((context) {
+        disconnectedCalls++;
+      });
+
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      await client.close();
+      await waitFor(() => disconnectedCalls == 1);
+      connectors.single.close();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(disconnectedCalls, 1);
+      expect(channel.connectionsCount, 0);
+    });
+
+    test('close from a user handler queues disconnected after the handler',
+        () async {
+      final order = <String>[];
+      register.onEvent('chat', (context) {
+        order.add('chat-start');
+        connectors.single.close();
+        order.add('chat-end');
+      });
+      register.onDisconnected((context) {
+        order.add('disconnected');
+      });
+
+      final client = await TestClient.connect(url);
+      clients.add(client);
+      await expectNextStatus(client, 'connected');
+
+      client.send('chat', {'text': 'x'});
+      await waitFor(() => order.contains('disconnected'));
+      expect(order, ['chat-start', 'chat-end', 'disconnected']);
+      expect(channel.connectionsCount, 0);
     });
   });
 }

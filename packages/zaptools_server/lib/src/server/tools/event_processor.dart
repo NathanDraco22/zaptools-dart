@@ -10,34 +10,34 @@ class EventProcessor {
 
   EventProcessor(this.eventCaller, this.webSocketConnection);
 
-  void notifyConnected() {
+  Future<void> notifyConnected() async {
     final connectedKey = "connected";
     final eventData = EventData(connectedKey, {}, {});
     final ctx = EventContext(eventData, webSocketConnection);
-    eventCaller.triggerEvent(ctx);
+    await eventCaller.triggerEvent(ctx);
   }
 
-  void notifyDisconnected() {
+  Future<void> notifyDisconnected() async {
     final connectedKey = "disconnected";
     final eventData = EventData(connectedKey, {}, {});
     final ctx = EventContext(eventData, webSocketConnection);
-    eventCaller.triggerEvent(ctx);
+    await eventCaller.triggerEvent(ctx);
   }
 
-  void notifyError() {
+  Future<void> notifyError() async {
     final connectedKey = "error";
     final eventData = EventData(connectedKey, {}, {});
     final ctx = EventContext(eventData, webSocketConnection);
-    eventCaller.triggerEvent(ctx);
+    await eventCaller.triggerEvent(ctx);
   }
 
-  void interceptRawData(dynamic data) {
+  Future<void> interceptRawData(dynamic data) async {
     final eventData = Validators.convertAndValidate(data);
-    interceptEventData(eventData);
+    await interceptEventData(eventData);
   }
 
-  void interceptEventData(EventData eventData) {
+  Future<void> interceptEventData(EventData eventData) async {
     final ctx = EventContext(eventData, webSocketConnection);
-    eventCaller.triggerEvent(ctx);
+    await eventCaller.triggerEvent(ctx);
   }
 }

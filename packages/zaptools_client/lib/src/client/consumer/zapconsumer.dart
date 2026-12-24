@@ -7,6 +7,7 @@ import 'package:zaptools_client/src/shared/event_tools.dart';
 import 'package:zaptools_client/src/shared/helper.dart';
 import 'package:zaptools_client/zaptools_client.dart';
 
+import '../reconnect.dart';
 import 'zapclient.dart';
 
 /// A client based on Callbacks.
@@ -15,7 +16,17 @@ import 'zapclient.dart';
 class ZapConsumer extends ZapClient {
   ZapConsumer(
     super.url,
-  ) : _eventBook = EventBook();
+  ) : _eventBook = EventBook() {
+    _reconnect = ReconnectRunner(
+      connect: ({Iterable<String>? protocols}) => _open(protocols: protocols),
+      isConnected: () => isConnected,
+    );
+  }
+
+  late final ReconnectRunner _reconnect;
+  bool _disconnectRequested = false;
+  int _requestToken = 0;
+  int _sessionToken = 0;
 
   Function(ZapClientState state)? _connectionListener;
   final EventBook _eventBook;
@@ -36,34 +47,127 @@ class ZapConsumer extends ZapClient {
 
   @override
   Future<void> connect({Iterable<String>? protocols}) async {
+    _reconnect.cancelPending();
+    try {
+      await _open(protocols: protocols);
+    } catch (_) {
+      _reconnect.resumeIfEnabled();
+      rethrow;
+    }
+  }
+
+  Future<void> _open({Iterable<String>? protocols}) async {
+    final requestToken = ++_requestToken;
+    _disconnectRequested = false;
+    _reconnect.rememberProtocols(protocols);
     log("Connecting...", name: "Zap");
-    Future.microtask(() => _shareConnectionState(ZapClientState.connecting));
-    late WebSocketChannel channel;
+    Future.microtask(() {
+      if (requestToken != _requestToken) return;
+      _shareConnectionState(ZapClientState.connecting);
+    });
+
+    final previousSession = _session;
+    final previousSubscription = _subscription;
+    if (previousSession != null || previousSubscription != null) {
+      _sessionToken++;
+      _session = null;
+      _subscription = null;
+      try {
+        await previousSubscription?.cancel();
+      } catch (_) {}
+      try {
+        await previousSession?.webSocketSink.close();
+      } catch (e) {
+        log(
+          "Error closing the previous connection",
+          name: "Zap",
+          error: e.toString(),
+        );
+      }
+      if (requestToken != _requestToken) return;
+    }
+
+    WebSocketChannel? channel;
     try {
       channel = WebSocketChannel.connect(url, protocols: protocols);
       await channel.ready;
     } catch (e) {
+      if (requestToken != _requestToken) return;
       log("Failed connection to the server", name: "Zap", error: e.toString());
-      Future.microtask(() => _shareConnectionState(ZapClientState.error));
+      Future.microtask(() {
+        if (requestToken == _requestToken) {
+          _shareConnectionState(ZapClientState.error);
+        }
+      });
       throw Exception("Unable to connect to the server\n${e.toString()}");
     }
-    _session = (webSocketSink: channel.sink, stream: channel.stream);
-    _start();
+    final connectedChannel = channel;
+    if (requestToken != _requestToken) {
+      try {
+        await connectedChannel.sink.close();
+      } catch (_) {}
+      return;
+    }
+    _session = (
+      webSocketSink: connectedChannel.sink,
+      stream: connectedChannel.stream,
+    );
+    final sessionToken = ++_sessionToken;
+    _start(sessionToken);
+    _reconnect.sessionEstablished();
   }
 
   @override
   Future<void> disconnect() async {
-    await _session?.webSocketSink.close();
+    _disconnectRequested = true;
+    _requestToken++;
+    _reconnect.cancelPending();
+    final session = _session;
+    if (session == null) {
+      if (_currentConnectionState != ZapClientState.offline) {
+        _shareConnectionState(ZapClientState.offline);
+      }
+      return;
+    }
+    await session.webSocketSink.close();
   }
 
+  /// Enables automatic reconnection after an unexpected connection loss.
+  void enableAutoReconnect({
+    ReconnectPolicy policy = const ReconnectPolicy(),
+    Iterable<String>? protocols,
+  }) {
+    _reconnect.enable(policy: policy, protocols: protocols);
+  }
+
+  /// Disables automatic reconnection and cancels any pending attempt.
+  void disableAutoReconnect() {
+    if (_reconnect.isAttemptInFlight) {
+      _requestToken++;
+      if (_session == null &&
+          _currentConnectionState != ZapClientState.offline) {
+        _shareConnectionState(ZapClientState.offline);
+      }
+    }
+    _reconnect.disable();
+  }
+
+  /// Whether automatic reconnection is enabled.
+  bool get isAutoReconnectEnabled => _reconnect.isEnabled;
+
+  /// Waits [period] and performs a single reconnection attempt.
+  ///
+  /// While waiting, connection losses are absorbed by the manual attempt
+  /// instead of triggering a parallel automatic retry. If the consumer is
+  /// already connected when [period] elapses, the live session is kept.
   Future<void> tryReConnect(Duration period,
       {Iterable<String>? protocols}) async {
-    await Future.delayed(period);
-    try {
-      await connect(protocols: protocols);
-    } catch (e) {
+    _requestToken++;
+    final outcome = await _reconnect.tryReConnect(period, protocols: protocols);
+    if (outcome == ReconnectOutcome.failed &&
+        _session == null &&
+        _currentConnectionState != ZapClientState.online) {
       _shareConnectionState(ZapClientState.offline);
-      log("Unable to reconnect", name: "Zap");
     }
   }
 
@@ -123,13 +227,14 @@ class ZapConsumer extends ZapClient {
     }
   }
 
-  Future<void> _start() async {
+  void _start(int sessionToken) {
     final stream = _session?.stream;
     if (stream == null) return;
     final eventInvoker = EventInvoker(_eventBook);
     log("Online", name: "Zap");
     Future.microtask(
       () {
+        if (sessionToken != _sessionToken || _disconnectRequested) return;
         _shareConnectionState(ZapClientState.online);
         eventInvoker.invoke(EventData.fromEventName("connected"));
       },
@@ -137,6 +242,7 @@ class ZapConsumer extends ZapClient {
 
     _subscription = stream.listen(
       (data) {
+        if (sessionToken != _sessionToken) return;
         try {
           final eventData = Validators.convertAndValidate(data);
           eventInvoker.invoke(eventData);
@@ -147,14 +253,29 @@ class ZapConsumer extends ZapClient {
       },
       cancelOnError: true,
       onError: (error) {
+        if (sessionToken != _sessionToken) return;
+        final subscription = _subscription;
+        _session = null;
+        _subscription = null;
+        subscription?.cancel();
         _shareConnectionState(ZapClientState.error);
         log("Error", name: "Zap", error: error.toString());
+        if (!_disconnectRequested && sessionToken == _sessionToken) {
+          _reconnect.sessionLost();
+        }
       },
       onDone: () {
+        if (sessionToken != _sessionToken) return;
+        final subscription = _subscription;
+        _session = null;
+        _subscription = null;
+        subscription?.cancel();
         _shareConnectionState(ZapClientState.offline);
         eventInvoker.invoke(EventData.fromEventName("disconnected"));
         log("Offline", name: "Zap");
-        _subscription?.cancel();
+        if (!_disconnectRequested && sessionToken == _sessionToken) {
+          _reconnect.sessionLost();
+        }
       },
     );
   }

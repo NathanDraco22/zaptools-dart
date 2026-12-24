@@ -81,6 +81,15 @@ await client.unsubscribe('news');
 await client.disconnect();
 ```
 
+**Sending events**
+
+`sendEvent` sends normal Zaptools events over the notification websocket, using the same wire format as `ZapConsumer.sendEvent` (`eventName`, `payload` and optional `headers`). Events are not queued offline: calling it while not connected throws an `Exception`.
+
+```dart
+await client.connect();
+await client.sendEvent('chat', {'text': 'hola'}, headers: {'trace': '1'});
+```
+
 **Stream**
 
 ```dart
@@ -99,5 +108,41 @@ await for (final event in client.notifications) {
 The server sends `NotificationType.status` with `NotificationStatus.connected` once the connection is registered and ready to receive subscriptions, and `error` if an application event handler fails. The client synthesizes `NotificationStatus.disconnected` when the session ends (once) and then closes the `notifications` stream.
 
 `connect` buffers events until `notifications` is listened to, so the initial `connected` status is not lost. Notifications sent to `*all*` (or an empty channel, or `allChannel`) reach every connected client. Concrete channels are created dynamically on `subscribe`; `unsubscribe(channel)` stops receiving messages from a channel. Calling `connect()` again after a disconnection keeps registered callbacks and exposes a fresh `notifications` stream.
+
+## Auto reconnect
+
+`ZapNotificationClient` and `ZapConsumer` share the same reconnection support. Enable it with `enableAutoReconnect()`; after an unexpected disconnection the client retries with exponential backoff. Subscriptions made with `subscribe()` are restored automatically after the notification client reconnects.
+
+```dart
+client.enableAutoReconnect(
+  policy: const ReconnectPolicy(
+    initialDelay: Duration(seconds: 1),
+    maxDelay: Duration(seconds: 30),
+    backoffFactor: 2,
+    maxAttempts: 5, // null means unlimited attempts
+  ),
+);
+
+await client.connect();
+await client.subscribe('news'); // restored automatically after reconnecting
+
+// Manual single reconnection attempt.
+await client.tryReConnect(const Duration(seconds: 2));
+
+client.disableAutoReconnect();
+await client.disconnect();
+```
+
+`disconnect()` cancels any pending automatic reconnection and also invalidates an attempt that is already waiting for the websocket handshake, closing its socket instead of leaving an orphaned session. `disableAutoReconnect()` cancels pending timers and in-flight attempts, and `tryReConnect()` cancels any pending automatic timer and invalidates in-flight attempts before waiting its `period`, so only one socket is opened. While the manual attempt waits or connects, connection losses are absorbed by it instead of triggering a parallel automatic retry; a failed `tryReConnect()` keeps automatic reconnection enabled and reschedules the automatic retry timer, while a superseded/cancelled attempt never overwrites the state of a newer online session (`ZapConsumer` only reports `offline` for a genuine failure when no active session exists). If the client is already connected when the `period` elapses, `tryReConnect()` completes successfully without opening a new socket, keeping the live session and its stream untouched. Calling `enableAutoReconnect()` while a retry timer is pending reschedules it with the new policy, while an in-flight automatic attempt is left to finish and reschedule using the new policy if it fails. A failed manual `connect()` also resumes automatic reconnection before rethrowing when auto reconnect is enabled (and does nothing extra when it is disabled). The same behavior applies to `ZapConsumer`, which additionally ignores events from a replaced session; calling `connect()` while already online closes the previous socket safely, while `tryReConnect()` keeps an existing online session. A failed initial `connect()` still throws.
+
+The same API is available on `ZapConsumer`:
+
+```dart
+final consumer = ZapConsumer(Uri.parse('ws://127.0.0.1:8000/'));
+consumer.enableAutoReconnect(
+  policy: const ReconnectPolicy(initialDelay: Duration(seconds: 1)),
+);
+await consumer.connect();
+```
 
 ### Contributions are wellcome!

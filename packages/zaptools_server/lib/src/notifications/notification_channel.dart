@@ -39,16 +39,33 @@ class NotificationChannel {
   Set<String> get channels => Set.unmodifiable(_channels.keys);
 
   /// Registers a connection so it receives [allChannel] notifications.
+  ///
+  /// If a different connection instance with the same id is already registered,
+  /// its subscriptions are discarded so the new connection does not inherit
+  /// them.
   void addConnection(WebSocketConnection connection) {
+    final existing = _connections[connection.id];
+    if (existing != null && !identical(existing, connection)) {
+      _removeSubscriptions(connection.id);
+    }
     _connections[connection.id] = connection;
   }
 
   /// Removes a connection and every subscription it owned.
+  ///
+  /// If [connection] is a stale instance that was already replaced by another
+  /// connection with the same id, this is a no-op and does not affect the
+  /// current connection.
   void removeConnection(WebSocketConnection connection) {
+    if (!identical(_connections[connection.id], connection)) return;
     _connections.remove(connection.id);
+    _removeSubscriptions(connection.id);
+  }
+
+  void _removeSubscriptions(String connectionId) {
     final emptyChannels = <String>[];
     _channels.forEach((name, connectionIds) {
-      connectionIds.remove(connection.id);
+      connectionIds.remove(connectionId);
       if (connectionIds.isEmpty) emptyChannels.add(name);
     });
     for (final name in emptyChannels) {
@@ -59,13 +76,18 @@ class NotificationChannel {
   /// Subscribes [connection] to [channel].
   ///
   /// Subscribing to [allChannel] (including `null`, empty or whitespace-only
-  /// values) is a no-op. The connection is registered automatically if it was
-  /// not registered yet.
+  /// values) is a no-op. The connection is registered automatically if its id
+  /// is not registered yet. If the id is already owned by a different
+  /// connection instance, the call is ignored so a stale instance cannot
+  /// replace the active connection or clear its subscriptions.
   void subscribe(WebSocketConnection connection, String? channel) {
     final normalized = normalizeChannel(channel);
     if (normalized == allChannel) return;
-    if (!_connections.containsKey(connection.id)) {
+    final registered = _connections[connection.id];
+    if (registered == null) {
       addConnection(connection);
+    } else if (!identical(registered, connection)) {
+      return;
     }
     _channels.putIfAbsent(normalized, () => <String>{}).add(connection.id);
   }
@@ -74,6 +96,7 @@ class NotificationChannel {
   void unsubscribe(WebSocketConnection connection, String? channel) {
     final normalized = normalizeChannel(channel);
     if (normalized == allChannel) return;
+    if (!identical(_connections[connection.id], connection)) return;
     final connectionIds = _channels[normalized];
     if (connectionIds == null) return;
     connectionIds.remove(connection.id);

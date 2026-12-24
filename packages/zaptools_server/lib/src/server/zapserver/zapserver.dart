@@ -44,7 +44,7 @@ class ZapServer with ZapServerRegister {
 
     server.listen((HttpRequest req) async {
       if (req.uri.path == path && WebSocketTransformer.isUpgradeRequest(req)) {
-        _connectionUpgrade(req);
+        await _connectionUpgrade(req);
         return;
       }
       final response = req.response;
@@ -58,7 +58,7 @@ class ZapServer with ZapServerRegister {
   }
 
   Future<void> close() async {
-    if (_server != null) return;
+    if (_server == null) return;
     await _server!.close();
   }
 
@@ -72,33 +72,54 @@ class ZapServer with ZapServerRegister {
     final channel = notificationChannel;
     if (channel != null) {
       channel.addConnection(conn);
-      _triggerChannelEvent(EventData("connected", {}, {}), conn);
+      await _triggerChannelEvent(EventData("connected", {}, {}), conn);
     }
     final connectedData = EventData("connected", {}, {});
-    _triggerUserEvent(connectedData, conn);
+    await _triggerUserEvent(connectedData, conn);
+
+    Future<void> pending = Future<void>.value();
+    void enqueue(Future<void> Function() action) {
+      pending = pending.then((_) => action()).catchError(
+        (Object error, StackTrace stackTrace) {
+          log(
+            "Error processing websocket message",
+            name: "ZapServer",
+            error: error.toString(),
+            stackTrace: stackTrace,
+          );
+        },
+      );
+    }
 
     late StreamSubscription subscription;
     subscription = webSocket.listen(
-      (onData) => _handleData(onData, conn),
+      (onData) => enqueue(() => _handleData(onData, conn)),
       onDone: () {
-        channel?.removeConnection(conn);
-        final disconnectedData = EventData("disconnected", {}, {});
-        _triggerUserEvent(disconnectedData, conn, notifyError: false);
-        subscription.cancel();
+        enqueue(() async {
+          channel?.removeConnection(conn);
+          final disconnectedData = EventData("disconnected", {}, {});
+          await _triggerUserEvent(disconnectedData, conn, notifyError: false);
+          await subscription.cancel();
+        });
       },
       onError: (Object error, StackTrace stackTrace) {
-        channel?.removeConnection(conn);
-        log(
-          "Websocket error",
-          name: "ZapServer",
-          error: error,
-          stackTrace: stackTrace,
-        );
+        enqueue(() async {
+          channel?.removeConnection(conn);
+          log(
+            "Websocket error",
+            name: "ZapServer",
+            error: error,
+            stackTrace: stackTrace,
+          );
+        });
       },
     );
   }
 
-  void _handleData(dynamic onData, WebSocketConnection connection) {
+  Future<void> _handleData(
+    dynamic onData,
+    WebSocketConnection connection,
+  ) async {
     final EventData eventData;
     try {
       eventData = Validators.convertAndValidate(onData);
@@ -113,29 +134,29 @@ class ZapServer with ZapServerRegister {
             eventData.name == unsubscribeEvent)) {
       // Notification subscription events belong exclusively to the channel's
       // internal event book and are never exposed to application handlers.
-      _triggerChannelEvent(eventData, connection);
+      await _triggerChannelEvent(eventData, connection);
       return;
     }
 
-    final handled = _triggerUserEvent(eventData, connection);
+    final handled = await _triggerUserEvent(eventData, connection);
 
     // Regular events are also forwarded to the notification channel's event
     // book so its internal handlers ("connected"/"error") remain reachable.
     // When the application handler failed, the notification error status was
     // already emitted, so the event is not dispatched twice.
     if (channel != null && handled) {
-      _triggerChannelEvent(eventData, connection);
+      await _triggerChannelEvent(eventData, connection);
     }
   }
 
-  bool _triggerUserEvent(
+  Future<bool> _triggerUserEvent(
     EventData eventData,
     WebSocketConnection connection, {
     bool notifyError = true,
-  }) {
+  }) async {
     final context = EventContext(eventData, connection);
     try {
-      _eventCaller.triggerEvent(context);
+      await _eventCaller.triggerEvent(context);
       return true;
     } catch (e, stackTrace) {
       log(
@@ -144,28 +165,33 @@ class ZapServer with ZapServerRegister {
         error: e.toString(),
         stackTrace: stackTrace,
       );
-      if (notifyError && notificationChannel != null) {
-        _triggerChannelEvent(
-          EventData(
-            "error",
-            'An error occurred in the event "${eventData.name}" \n $e',
-            {},
-          ),
+      if (notifyError) {
+        final detail =
+            'An error occurred in the event "${eventData.name}" \n $e';
+        if (notificationChannel != null) {
+          await _triggerChannelEvent(
+            EventData("error", detail, {}),
+            connection,
+          );
+        }
+        await _triggerUserEvent(
+          EventData("error", detail, {}),
           connection,
+          notifyError: false,
         );
       }
       return false;
     }
   }
 
-  void _triggerChannelEvent(
+  Future<void> _triggerChannelEvent(
     EventData eventData,
     WebSocketConnection connection,
-  ) {
+  ) async {
     final channel = notificationChannel;
     if (channel == null) return;
     try {
-      EventCaller(channel.eventBook)
+      await EventCaller(channel.eventBook)
           .triggerEvent(EventContext(eventData, connection));
     } catch (e, stackTrace) {
       log(

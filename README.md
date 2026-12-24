@@ -8,10 +8,10 @@
 </p>
 <p align="center">
   <a href="https://pub.dev/packages/zaptools_client">
-    <img src="https://img.shields.io/badge/client-0.6.0-blue?logo=flutter" alt="Client Version" />
+    <img src="https://img.shields.io/badge/client-0.7.0-blue?logo=flutter" alt="Client Version" />
   </a>
     <a href="https://pub.dev/packages/zaptools_server">
-    <img src="https://img.shields.io/badge/server-0.4.0-blue?logo=dart" alt="Server Version" />
+    <img src="https://img.shields.io/badge/server-0.5.0-blue?logo=dart" alt="Server Version" />
   </a>
   <a href="https://github.com/invertase/melos">
     <img src="https://img.shields.io/badge/maintained%20with-melos-f700ff.svg?style=flat-square" alt="Maintained with Melos" />
@@ -195,6 +195,16 @@ final app = ZapServer(
 
 final server = await app.start();
 
+// Normal events sent by clients are dispatched to application handlers,
+// which can answer through the notification channel.
+app.onEvent('chat', (context) {
+  notifications.notify(
+    'news',
+    {'echo': context.payload['text']},
+    headers: {'trace': context.headers['trace']},
+  );
+});
+
 // Broadcast to every registered client.
 notifications.notify('*all*', 'Server is up');
 
@@ -206,7 +216,26 @@ final sent = notifications.notify(
 );
 ```
 
-With `notificationChannel`, `ZapServer` registers each connection in the channel, cleans it up on disconnect and handles `subscribe`/`unsubscribe`. You can also integrate notifications into another `dart:io` HTTP server or framework with `IONotificationConnector(request, notifications)`.
+With `notificationChannel`, `ZapServer` registers each connection in the channel, cleans it up on disconnect and handles `subscribe`/`unsubscribe`. Normal events continue to reach `app.onEvent(...)` handlers. You can also integrate notifications into another `dart:io` HTTP server or framework with `IONotificationConnector(request, notifications)` and an optional `eventRegister`:
+
+```dart
+final register = EventRegister();
+
+register.onEvent('chat', (context) {
+  notifications.notify(
+    'news',
+    {'echo': context.payload['text']},
+    headers: {'trace': context.headers['trace']},
+  );
+});
+
+final connector = IONotificationConnector(
+  request,
+  notifications,
+  eventRegister: register,
+);
+await connector.start();
+```
 
 **Client (callbacks)**
 
@@ -227,6 +256,9 @@ client.onNotification((event) {
 
 await client.connect();
 await client.subscribe('news');
+
+// Send a normal event over the notification websocket.
+await client.sendEvent('chat', {'text': 'hola'}, headers: {'trace': '1'});
 ```
 
 **Client (stream)**
@@ -238,6 +270,29 @@ client.notifications.listen((event) {
 ```
 
 `ZapNotificationClient` can use callbacks, the stream, or both; they receive the same events. The server sends `status: connected` when the connection is registered and ready to receive subscriptions, and `status: error` if an application handler fails. The client synthesizes `status: disconnected` once when the session ends and closes the stream.
+
+**Auto reconnect**
+
+Both `ZapNotificationClient` and `ZapConsumer` expose `enableAutoReconnect()` with a shared `ReconnectPolicy` (exponential backoff) plus `tryReConnect()`:
+
+`tryReConnect()` keeps an already-connected session intact, and while its delay or connection attempt is active it absorbs connection losses so only one reconnection attempt runs (rescheduling automatic retries if the manual attempt genuinely fails).
+
+```dart
+client.enableAutoReconnect(
+  policy: const ReconnectPolicy(
+    initialDelay: Duration(seconds: 1),
+    maxDelay: Duration(seconds: 30),
+    backoffFactor: 2,
+    maxAttempts: 5, // null means unlimited
+  ),
+);
+
+await client.connect();
+await client.subscribe('news'); // restored automatically after reconnect
+// ...
+client.disableAutoReconnect();
+await client.disconnect();
+```
 
 Full examples are available in the package READMEs:
 [`zaptools_client`](packages/zaptools_client/README.md) and [`zaptools_server`](packages/zaptools_server/README.md).

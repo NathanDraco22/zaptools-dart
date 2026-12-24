@@ -24,14 +24,45 @@ class _TestNotificationServer {
       StreamController<WebSocket>.broadcast(sync: true);
   final StreamController<Map<String, dynamic>> _controlsController =
       StreamController<Map<String, dynamic>>.broadcast(sync: true);
+  final StreamController<void> _upgradeRequestsController =
+      StreamController<void>.broadcast(sync: true);
+
+  /// When set, websocket upgrades wait for this completer to complete before
+  /// performing the handshake.
+  Completer<void>? upgradeGate;
+
+  /// Number of upcoming upgrade requests that should be rejected with a 503.
+  int failNextUpgrades = 0;
+
+  int _acceptedConnections = 0;
+  int _upgradeRequests = 0;
+
+  /// Number of websocket connections accepted over the server lifetime.
+  int get acceptedConnections => _acceptedConnections;
+
+  /// Number of websocket upgrade requests received.
+  int get upgradeRequests => _upgradeRequests;
 
   Uri get url => Uri.parse('ws://127.0.0.1:${_server.port}/');
+
+  /// Number of websocket clients currently connected to the test server.
+  int get connectedClientCount => _clients.length;
 
   /// Completes with the next client socket accepted by the server.
   Future<WebSocket> nextConnection() => _connectionsController.stream.first;
 
+  /// Completes when the server receives the next websocket upgrade request.
+  Future<void> nextUpgradeRequest() => _upgradeRequestsController.stream.first;
+
   /// Completes with the next subscribe/unsubscribe control message matching
   /// [eventName] and optionally [channel].
+  /// Completes with the next incoming message (control or normal event)
+  /// matching [eventName].
+  Future<Map<String, dynamic>> nextEvent(String eventName) {
+    return _controlsController.stream
+        .firstWhere((event) => event['eventName'] == eventName);
+  }
+
   Future<Map<String, dynamic>> nextControl(
     String eventName, {
     String? channel,
@@ -51,6 +82,24 @@ class _TestNotificationServer {
       return;
     }
 
+    if (!_upgradeRequestsController.isClosed) {
+      _upgradeRequestsController.add(null);
+    }
+    _upgradeRequests++;
+    final gate = upgradeGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+
+    if (failNextUpgrades > 0) {
+      failNextUpgrades--;
+      try {
+        request.response.statusCode = HttpStatus.serviceUnavailable;
+        await request.response.close();
+      } catch (_) {}
+      return;
+    }
+
     final WebSocket socket;
     try {
       socket = await WebSocketTransformer.upgrade(request);
@@ -58,6 +107,7 @@ class _TestNotificationServer {
       return;
     }
 
+    _acceptedConnections++;
     _clients.add(socket);
     _subscriptions[socket] = <String>{};
 
@@ -75,7 +125,9 @@ class _TestNotificationServer {
         } else if (eventName == '__zap_unsubscribe' && channel is String) {
           _subscriptions[socket]!.remove(channel);
         }
-        _controlsController.add(control);
+        if (!_controlsController.isClosed) {
+          _controlsController.add(control);
+        }
       },
       onDone: () {
         _clients.remove(socket);
@@ -88,7 +140,9 @@ class _TestNotificationServer {
     );
 
     _sendNotification(socket, type: 'status', status: 'connected');
-    _connectionsController.add(socket);
+    if (!_connectionsController.isClosed) {
+      _connectionsController.add(socket);
+    }
   }
 
   void _sendNotification(
@@ -160,6 +214,10 @@ class _TestNotificationServer {
   }
 
   Future<void> close() async {
+    final gate = upgradeGate;
+    if (gate != null && !gate.isCompleted) {
+      gate.complete();
+    }
     for (final socket in List<WebSocket>.of(_clients)) {
       try {
         await socket.close();
@@ -169,7 +227,22 @@ class _TestNotificationServer {
     _subscriptions.clear();
     await _connectionsController.close();
     await _controlsController.close();
+    await _upgradeRequestsController.close();
     await _server.close(force: true);
+  }
+}
+
+Future<void> _waitFor(
+  bool Function() condition, {
+  String? reason,
+  Duration timeout = const Duration(seconds: 2),
+}) async {
+  final stopwatch = Stopwatch()..start();
+  while (!condition()) {
+    if (stopwatch.elapsed > timeout) {
+      throw TimeoutException('Timed out waiting for ${reason ?? 'condition'}');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
   }
 }
 
@@ -343,6 +416,71 @@ void main() {
 
       await expectLater(client.subscribe('news'), throwsException);
       await expectLater(client.unsubscribe('news'), throwsException);
+    });
+
+    test('sendEvent throws an Exception when not connected', () async {
+      final client = createClient();
+
+      await expectLater(
+        client.sendEvent('chat', {'text': 'hola'}),
+        throwsA(
+          isA<Exception>().having(
+            (error) => error.toString(),
+            'message',
+            contains('ZapNotificationClient is not connected to the server'),
+          ),
+        ),
+      );
+      await expectLater(
+        client.sendEvent('chat', {'text': 'hola'}, headers: {'trace': '1'}),
+        throwsException,
+      );
+    });
+
+    test('sendEvent sends eventName, payload and headers to the server',
+        () async {
+      final client = createClient();
+      await client.connect();
+
+      final eventFuture = server.nextEvent('chat');
+      await client.sendEvent(
+        'chat',
+        {'text': 'hola'},
+        headers: {'trace': '1'},
+      );
+
+      final event = await eventFuture.timeout(const Duration(seconds: 2));
+      expect(event, {
+        'eventName': 'chat',
+        'payload': {'text': 'hola'},
+        'headers': {'trace': '1'},
+      });
+    });
+
+    test('sendEvent omits headers when not provided', () async {
+      final client = createClient();
+      await client.connect();
+
+      final eventFuture = server.nextEvent('ping');
+      await client.sendEvent('ping', 'pong');
+
+      final event = await eventFuture.timeout(const Duration(seconds: 2));
+      expect(event, {
+        'eventName': 'ping',
+        'payload': 'pong',
+      });
+      expect(event.containsKey('headers'), isFalse);
+    });
+
+    test('sendEvent throws after disconnect', () async {
+      final client = createClient();
+      await client.connect();
+      await client.disconnect();
+
+      await expectLater(
+        client.sendEvent('chat', {'text': 'hola'}),
+        throwsException,
+      );
     });
 
     test('delivers status connected through a stream listened to after connect',
@@ -846,6 +984,556 @@ void main() {
         1,
       );
       await iterator.cancel();
+    });
+
+    test(
+        'auto reconnect reconnects, keeps callbacks and restores subscriptions',
+        () async {
+      final client = createClient();
+      final events = <NotificationEvent>[];
+      client.onNotification(events.add);
+
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+
+      final firstStream = client.notifications;
+      final firstIterator = StreamIterator<NotificationEvent>(firstStream);
+      expect(await firstIterator.moveNext(), isTrue);
+      expect(firstIterator.current.status, NotificationStatus.connected);
+
+      final subscribed = server.nextControl('__zap_subscribe', channel: 'news');
+      await client.subscribe('news');
+      await subscribed;
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 20),
+          maxDelay: Duration(milliseconds: 50),
+          backoffFactor: 2,
+        ),
+      );
+      expect(client.isAutoReconnectEnabled, isTrue);
+
+      final secondSocketFuture = server.nextConnection();
+      final resubscribed =
+          server.nextControl('__zap_subscribe', channel: 'news');
+
+      await firstSocket.close();
+
+      final secondSocket =
+          await secondSocketFuture.timeout(const Duration(seconds: 2));
+      expect(secondSocket, isNot(same(firstSocket)));
+      await resubscribed.timeout(const Duration(seconds: 2));
+
+      await _waitFor(
+        () =>
+            events
+                .where((event) =>
+                    event.type == NotificationType.status &&
+                    event.status == NotificationStatus.connected)
+                .length >=
+            2,
+        reason: 'second connected notification',
+      );
+      expect(client.isConnected, isTrue);
+
+      final secondStream = client.notifications;
+      expect(identical(firstStream, secondStream), isFalse);
+      final secondIterator = StreamIterator<NotificationEvent>(secondStream);
+      expect(await secondIterator.moveNext(), isTrue);
+      expect(secondIterator.current.status, NotificationStatus.connected);
+
+      server.sendToChannel('news', payload: 'after-reconnect');
+      expect(await secondIterator.moveNext(), isTrue);
+      expect(secondIterator.current.type, NotificationType.message);
+      expect(secondIterator.current.channel, 'news');
+      expect(secondIterator.current.payload, 'after-reconnect');
+      expect(events.last.type, NotificationType.message);
+      expect(events.last.payload, 'after-reconnect');
+
+      // The previous stream received disconnected and then closed.
+      expect(await firstIterator.moveNext(), isTrue);
+      expect(firstIterator.current.status, NotificationStatus.disconnected);
+      expect(await firstIterator.moveNext(), isFalse);
+      await secondIterator.cancel();
+    });
+
+    test(
+        'tryReConnect absorbs auto reconnect during its delay and opens one session',
+        () async {
+      final client = createClient();
+      final events = <NotificationEvent>[];
+      client.onNotification(events.add);
+
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+      await _waitFor(
+        () => client.isConnected,
+        reason: 'initial connection',
+      );
+
+      final subscribed =
+          server.nextControl('__zap_subscribe', channel: 'orders');
+      await client.subscribe('orders');
+      await subscribed;
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 20),
+          maxDelay: Duration(milliseconds: 50),
+          backoffFactor: 2,
+        ),
+      );
+
+      final firstStream = client.notifications;
+      final secondSocketFuture = server.nextConnection();
+      final resubscribed =
+          server.nextControl('__zap_subscribe', channel: 'orders');
+
+      final manual = client.tryReConnect(const Duration(milliseconds: 200));
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      await firstSocket.close();
+
+      await manual.timeout(const Duration(seconds: 2));
+      final secondSocket =
+          await secondSocketFuture.timeout(const Duration(seconds: 2));
+      expect(secondSocket, isNot(same(firstSocket)));
+      await resubscribed.timeout(const Duration(seconds: 2));
+
+      await _waitFor(
+        () =>
+            client.isConnected &&
+            events
+                    .where((event) =>
+                        event.type == NotificationType.status &&
+                        event.status == NotificationStatus.connected)
+                    .length ==
+                2,
+        reason: 'single manual reconnection',
+      );
+      // Wait past the automatic delay to catch any duplicated attempt.
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      expect(client.isConnected, isTrue);
+      expect(server.acceptedConnections, 2);
+      expect(server.connectedClientCount, 1);
+
+      final connectedIndices = <int>[
+        for (var i = 0; i < events.length; i++)
+          if (events[i].type == NotificationType.status &&
+              events[i].status == NotificationStatus.connected)
+            i,
+      ];
+      final disconnectedIndices = <int>[
+        for (var i = 0; i < events.length; i++)
+          if (events[i].type == NotificationType.status &&
+              events[i].status == NotificationStatus.disconnected)
+            i,
+      ];
+      expect(connectedIndices, hasLength(2));
+      expect(disconnectedIndices, hasLength(1));
+      expect(disconnectedIndices.single, lessThan(connectedIndices.last));
+
+      final secondStream = client.notifications;
+      expect(identical(firstStream, secondStream), isFalse);
+      final iterator = StreamIterator<NotificationEvent>(secondStream);
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.type, NotificationType.status);
+      expect(iterator.current.status, NotificationStatus.connected);
+
+      server.sendToChannel('orders', payload: 'after-manual-reconnect');
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.type, NotificationType.message);
+      expect(iterator.current.channel, 'orders');
+      expect(iterator.current.payload, 'after-manual-reconnect');
+      expect(events.last.type, NotificationType.message);
+      expect(events.last.payload, 'after-manual-reconnect');
+      await iterator.cancel();
+    });
+
+    test('tryReConnect while connected keeps the live session', () async {
+      final client = createClient();
+      final events = <NotificationEvent>[];
+      client.onNotification(events.add);
+
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+      await _waitFor(
+        () => client.isConnected,
+        reason: 'initial connection',
+      );
+      final firstStream = client.notifications;
+
+      await client.tryReConnect(const Duration(milliseconds: 20));
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      expect(client.isConnected, isTrue);
+      expect(server.acceptedConnections, 1);
+      expect(server.connectedClientCount, 1);
+      expect(
+        events.where((event) =>
+            event.type == NotificationType.status &&
+            event.status == NotificationStatus.disconnected),
+        isEmpty,
+      );
+      expect(
+        events.where((event) =>
+            event.type == NotificationType.status &&
+            event.status == NotificationStatus.connected),
+        hasLength(1),
+      );
+
+      // The original stream is still open and buffered the initial status.
+      final iterator = StreamIterator<NotificationEvent>(firstStream);
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.status, NotificationStatus.connected);
+      server.sendToChannel(allChannel, payload: 'still-live');
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.type, NotificationType.message);
+      expect(iterator.current.channel, allChannel);
+      expect(iterator.current.payload, 'still-live');
+      await iterator.cancel();
+      expect(firstSocket, isNotNull);
+    });
+
+    test('disconnect cancels pending auto reconnect', () async {
+      final client = createClient();
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+      await _waitFor(() => client.isConnected, reason: 'initial connection');
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 50),
+          maxDelay: Duration(milliseconds: 50),
+        ),
+      );
+
+      // Drop from the server: a reconnect attempt gets scheduled.
+      await firstSocket.close();
+      await client.disconnect();
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+
+      expect(server.connectedClientCount, 0);
+      expect(client.isConnected, isFalse);
+    });
+
+    test('manual disconnect does not trigger auto reconnect', () async {
+      final client = createClient();
+      await client.connect();
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 20),
+          maxDelay: Duration(milliseconds: 40),
+        ),
+      );
+
+      await client.disconnect();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(server.connectedClientCount, 0);
+      expect(client.isConnected, isFalse);
+    });
+
+    test('disableAutoReconnect stops reconnection', () async {
+      final client = createClient();
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(initialDelay: Duration(milliseconds: 10)),
+      );
+      client.disableAutoReconnect();
+      expect(client.isAutoReconnectEnabled, isFalse);
+
+      await firstSocket.close();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      expect(server.connectedClientCount, 0);
+      expect(client.isConnected, isFalse);
+    });
+
+    test('tryReConnect reconnects and restores subscriptions', () async {
+      final client = createClient();
+      final events = <NotificationEvent>[];
+      client.onNotification(events.add);
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+
+      final subscribed =
+          server.nextControl('__zap_subscribe', channel: 'orders');
+      await client.subscribe('orders');
+      await subscribed;
+
+      await firstSocket.close();
+      await _waitFor(
+        () => events.any((event) =>
+            event.type == NotificationType.status &&
+            event.status == NotificationStatus.disconnected),
+        reason: 'disconnected after server close',
+      );
+      expect(client.isConnected, isFalse);
+
+      final secondSocketFuture = server.nextConnection();
+      final resubscribed =
+          server.nextControl('__zap_subscribe', channel: 'orders');
+
+      await client.tryReConnect(const Duration(milliseconds: 10));
+      await secondSocketFuture.timeout(const Duration(seconds: 2));
+      await resubscribed.timeout(const Duration(seconds: 2));
+
+      await _waitFor(
+        () => client.isConnected,
+        reason: 'connected after tryReConnect',
+      );
+      await _waitFor(
+        () =>
+            events
+                .where((event) =>
+                    event.type == NotificationType.status &&
+                    event.status == NotificationStatus.connected)
+                .length >=
+            2,
+        reason: 'connected notification after tryReConnect',
+      );
+
+      final iterator = StreamIterator<NotificationEvent>(client.notifications);
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.status, NotificationStatus.connected);
+
+      server.sendToChannel('orders', payload: 'manual-reconnect');
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.channel, 'orders');
+      expect(iterator.current.payload, 'manual-reconnect');
+      await iterator.cancel();
+    });
+
+    test('disconnect cancels an in-flight automatic reconnect attempt',
+        () async {
+      final client = createClient();
+      final events = <NotificationEvent>[];
+      client.onNotification(events.add);
+
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+      await _waitFor(() => client.isConnected, reason: 'initial connection');
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 20),
+          maxDelay: Duration(milliseconds: 20),
+        ),
+      );
+
+      final gate = Completer<void>();
+      server.upgradeGate = gate;
+      final upgradeRequested = server.nextUpgradeRequest();
+
+      await firstSocket.close();
+      await upgradeRequested.timeout(const Duration(seconds: 2));
+
+      // The automatic attempt is now waiting for the websocket handshake.
+      await client.disconnect();
+      gate.complete();
+      server.upgradeGate = null;
+
+      await _waitFor(
+        () => server.connectedClientCount == 0,
+        reason: 'discarded handshake socket cleanup',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      expect(client.isConnected, isFalse);
+      expect(server.connectedClientCount, 0);
+      expect(
+        events
+            .where((event) =>
+                event.type == NotificationType.status &&
+                event.status == NotificationStatus.connected)
+            .length,
+        1,
+      );
+      expect(
+        events
+            .where((event) =>
+                event.type == NotificationType.status &&
+                event.status == NotificationStatus.disconnected)
+            .length,
+        1,
+      );
+    });
+
+    test('tryReConnect cancels a pending automatic reconnect timer', () async {
+      final client = createClient();
+      final events = <NotificationEvent>[];
+      client.onNotification(events.add);
+
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+      await _waitFor(() => client.isConnected, reason: 'initial connection');
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 400),
+          maxDelay: Duration(milliseconds: 400),
+        ),
+      );
+
+      final disconnected = Completer<void>();
+      client.onNotification((event) {
+        if (event.type == NotificationType.status &&
+            event.status == NotificationStatus.disconnected &&
+            !disconnected.isCompleted) {
+          disconnected.complete();
+        }
+      });
+
+      final secondConnection = server.nextConnection();
+      await firstSocket.close();
+      await disconnected.future.timeout(const Duration(seconds: 2));
+
+      await client.tryReConnect(const Duration(milliseconds: 10));
+      final secondSocket =
+          await secondConnection.timeout(const Duration(seconds: 2));
+      expect(secondSocket, isNot(same(firstSocket)));
+      await _waitFor(() => client.isConnected, reason: 'manual reconnect');
+
+      // Wait past the original automatic timer to ensure it was cancelled and
+      // no second socket is opened.
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(server.connectedClientCount, 1);
+      expect(server.acceptedConnections, 2);
+      expect(client.isConnected, isTrue);
+    });
+
+    test('disableAutoReconnect cancels an in-flight reconnect attempt',
+        () async {
+      final client = createClient();
+      final firstSocketFuture = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstSocketFuture;
+      await _waitFor(() => client.isConnected, reason: 'initial connection');
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 20),
+          maxDelay: Duration(milliseconds: 20),
+        ),
+      );
+
+      final gate = Completer<void>();
+      server.upgradeGate = gate;
+      final upgradeRequested = server.nextUpgradeRequest();
+      await firstSocket.close();
+      await upgradeRequested.timeout(const Duration(seconds: 2));
+
+      client.disableAutoReconnect();
+      expect(client.isAutoReconnectEnabled, isFalse);
+      gate.complete();
+      server.upgradeGate = null;
+
+      await _waitFor(
+        () => server.connectedClientCount == 0,
+        reason: 'discarded handshake socket cleanup',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      expect(client.isConnected, isFalse);
+      expect(server.connectedClientCount, 0);
+    });
+
+    test('failed tryReConnect resumes automatic reconnect when enabled',
+        () async {
+      final client = createClient();
+      final connected = Completer<void>();
+      client.onNotification((event) {
+        if (event.type == NotificationType.status &&
+            event.status == NotificationStatus.connected &&
+            !connected.isCompleted) {
+          connected.complete();
+        }
+      });
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 20),
+          maxDelay: Duration(milliseconds: 20),
+          maxAttempts: 3,
+        ),
+      );
+      server.failNextUpgrades = 1;
+
+      final retryConnection = server.nextConnection();
+      await client.tryReConnect(const Duration(milliseconds: 5));
+      expect(client.isConnected, isFalse);
+      expect(server.upgradeRequests, 1);
+
+      await retryConnection.timeout(const Duration(seconds: 2));
+      await _waitFor(
+        () => client.isConnected && connected.isCompleted,
+        reason: 'automatic retry after failed manual attempt',
+      );
+      expect(server.upgradeRequests, 2);
+    });
+
+    test('failed connect during an in-flight automatic attempt resumes retries',
+        () async {
+      final client = createClient();
+      var connectedCount = 0;
+      client.onNotification((event) {
+        if (event.type == NotificationType.status &&
+            event.status == NotificationStatus.connected) {
+          connectedCount++;
+        }
+      });
+
+      final firstConnection = server.nextConnection();
+      await client.connect();
+      final firstSocket = await firstConnection;
+      await _waitFor(
+        () => client.isConnected && connectedCount == 1,
+        reason: 'initial connection',
+      );
+
+      client.enableAutoReconnect(
+        policy: const ReconnectPolicy(
+          initialDelay: Duration(milliseconds: 5),
+          maxDelay: Duration(milliseconds: 5),
+        ),
+      );
+
+      final gate = Completer<void>();
+      server.upgradeGate = gate;
+      final autoAttemptStarted = server.nextUpgradeRequest();
+      await firstSocket.close();
+      await autoAttemptStarted.timeout(const Duration(seconds: 2));
+
+      final manualAttemptStarted = server.nextUpgradeRequest();
+      final connectFuture = client.connect();
+      final connectExpectation = expectLater(connectFuture, throwsException);
+      await manualAttemptStarted.timeout(const Duration(seconds: 2));
+
+      server.failNextUpgrades = 2;
+      final retryConnection = server.nextConnection();
+      gate.complete();
+      server.upgradeGate = null;
+
+      await connectExpectation.timeout(const Duration(seconds: 2));
+      await retryConnection.timeout(const Duration(seconds: 2));
+      await _waitFor(
+        () => client.isConnected && connectedCount >= 2,
+        reason: 'automatic retry after failed manual connect',
+      );
+      expect(server.upgradeRequests, 4);
     });
 
     test('connect throws an Exception when the server is unreachable',
