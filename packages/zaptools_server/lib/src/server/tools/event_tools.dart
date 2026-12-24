@@ -2,8 +2,6 @@ import 'event_context.dart';
 
 typedef ContextCallBack = void Function(EventContext context);
 
-
-
 class ServerEvent {
   String name;
   ContextCallBack callback;
@@ -19,7 +17,6 @@ class ServerEventBook {
 
   ServerEvent? getEvent(String eventName) => eventRecords[eventName];
 }
-
 
 class EventCaller {
   ServerEventBook eventBook;

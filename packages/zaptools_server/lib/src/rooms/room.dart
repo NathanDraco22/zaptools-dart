@@ -7,16 +7,16 @@ class Room {
   Room(this.name);
   String name;
 
-  final Map<String,WebSocketConnection> _connections = {};
+  final Map<String, WebSocketConnection> _connections = {};
   final Map<String, MetaTag> _meta = {};
 
   int get connectionsNumber => _connections.length;
-  
+
   /// Add a connection to the room.
-  /// 
+  ///
   /// [metaTag] is for including extra information.
-  void add(WebSocketConnection connection,{MetaTag? metaTag }){
-    if(metaTag !=null){
+  void add(WebSocketConnection connection, {MetaTag? metaTag}) {
+    if (metaTag != null) {
       _meta[connection.id] = metaTag;
     }
     _connections[connection.id] = connection;
@@ -29,7 +29,7 @@ class Room {
   }
 
   /// [send] a event to all room
-  /// 
+  ///
   /// [exclude] parameter for excluding a connection
   void send(
     String eventName,
@@ -46,6 +46,5 @@ class Room {
   }
 
   /// get [MetaTag] from a connection if exist in the room.
-  MetaTag? getMeta(WebSocketConnection connection) 
-    => _meta[connection.id];
+  MetaTag? getMeta(WebSocketConnection connection) => _meta[connection.id];
 }

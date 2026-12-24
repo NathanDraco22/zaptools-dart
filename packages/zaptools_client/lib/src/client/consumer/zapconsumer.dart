@@ -56,7 +56,8 @@ class ZapConsumer extends ZapClient {
     await _session?.webSocketSink.close();
   }
 
-  Future<void> tryReConnect(Duration period, {Iterable<String>? protocols}) async {
+  Future<void> tryReConnect(Duration period,
+      {Iterable<String>? protocols}) async {
     await Future.delayed(period);
     try {
       await connect(protocols: protocols);
@@ -67,7 +68,8 @@ class ZapConsumer extends ZapClient {
   }
 
   @override
-  Future<void> sendEvent(String eventName, dynamic payload, {Map<String, dynamic>? headers}) async {
+  Future<void> sendEvent(String eventName, dynamic payload,
+      {Map<String, dynamic>? headers}) async {
     final data = {
       "eventName": eventName,
       "payload": payload,

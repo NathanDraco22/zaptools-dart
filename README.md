@@ -8,10 +8,10 @@
 </p>
 <p align="center">
   <a href="https://pub.dev/packages/zaptools_client">
-    <img src="https://img.shields.io/badge/client-0.4.0-blue?logo=flutter" alt="Client Version" />
+    <img src="https://img.shields.io/badge/client-0.6.0-blue?logo=flutter" alt="Client Version" />
   </a>
     <a href="https://pub.dev/packages/zaptools_server">
-    <img src="https://img.shields.io/badge/server-0.3.0-blue?logo=dart" alt="Server Version" />
+    <img src="https://img.shields.io/badge/server-0.4.0-blue?logo=dart" alt="Server Version" />
   </a>
   <a href="https://github.com/invertase/melos">
     <img src="https://img.shields.io/badge/maintained%20with-melos-f700ff.svg?style=flat-square" alt="Maintained with Melos" />
@@ -177,6 +177,70 @@ The `disconnect` method closes the websocket connection with the server.
 ```dart
 zConsumer.disconnect();
 ```
+
+### Notification Channel
+
+Zaptools provides a server-to-client notification channel on top of the same notification protocol in Python and Dart. Every registered connection receives notifications sent to `*all*` (or an empty/`null`/whitespace channel name). Concrete channels are created dynamically when a client subscribes to them.
+
+**Server**
+
+```dart
+import 'package:zaptools_server/zaptools_server.dart';
+
+final notifications = NotificationChannel();
+final app = ZapServer(
+  path: '/notifications',
+  notificationChannel: notifications,
+);
+
+final server = await app.start();
+
+// Broadcast to every registered client.
+notifications.notify('*all*', 'Server is up');
+
+// Send only to clients subscribed to "news". Returns successful deliveries.
+final sent = notifications.notify(
+  'news',
+  {'title': 'Hello'},
+  headers: {'priority': 'high'},
+);
+```
+
+With `notificationChannel`, `ZapServer` registers each connection in the channel, cleans it up on disconnect and handles `subscribe`/`unsubscribe`. You can also integrate notifications into another `dart:io` HTTP server or framework with `IONotificationConnector(request, notifications)`.
+
+**Client (callbacks)**
+
+```dart
+import 'package:zaptools_client/zaptools_client.dart';
+
+final client = ZapNotificationClient(
+  Uri.parse('ws://127.0.0.1:8000/notifications?id=my-connection'),
+);
+
+client.onNotification((event) {
+  if (event.type == NotificationType.status) {
+    print('status: ${event.status?.value}');
+  } else {
+    print('${event.channel}: ${event.payload} ${event.headers}');
+  }
+});
+
+await client.connect();
+await client.subscribe('news');
+```
+
+**Client (stream)**
+
+```dart
+client.notifications.listen((event) {
+  print('${event.type.value} ${event.status?.value} ${event.channel}');
+});
+```
+
+`ZapNotificationClient` can use callbacks, the stream, or both; they receive the same events. The server sends `status: connected` when the connection is registered and ready to receive subscriptions, and `status: error` if an application handler fails. The client synthesizes `status: disconnected` once when the session ends and closes the stream.
+
+Full examples are available in the package READMEs:
+[`zaptools_client`](packages/zaptools_client/README.md) and [`zaptools_server`](packages/zaptools_server/README.md).
 
 ### Contributions are wellcome!
 

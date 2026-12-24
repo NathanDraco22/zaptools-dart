@@ -8,7 +8,6 @@ import '../tools/event_register.dart';
 import '../tools/event_tools.dart';
 import '../websocket_connection.dart';
 
-
 @Deprecated("will removed in 0.3.0")
 Future<void> plugAndStartWithIO(
     HttpRequest request, EventRegister eventRegister,
@@ -21,7 +20,7 @@ Future<void> plugAndStartWithIO(
   final proccesor = EventProcessor(eventCaller, wsConn);
   proccesor.notifyConnected();
   StreamSubscription? subscription;
-  subscription =  websocket.listen(
+  subscription = websocket.listen(
     proccesor.interceptRawData,
     onDone: () {
       subscription?.cancel();

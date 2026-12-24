@@ -8,12 +8,8 @@ import '../tools/event_tools.dart';
 import '../websocket_connection.dart';
 
 class IOConnector {
-
-  IOConnector(
-    this.request, 
-    this.eventRegister, 
-    {this.idStrategy = const DefaultIDStrategy()}
-  );
+  IOConnector(this.request, this.eventRegister,
+      {this.idStrategy = const DefaultIDStrategy()});
 
   final HttpRequest request;
   final EventRegister eventRegister;
@@ -21,7 +17,7 @@ class IOConnector {
 
   StreamSubscription? subscription;
 
-  void start()async{
+  void start() async {
     final websocket = await WebSocketTransformer.upgrade(request);
     final adapter = IOadapter(websocket);
     final eventCaller = EventCaller(eventRegister.eventBook);
@@ -29,7 +25,7 @@ class IOConnector {
     final wsConn = WebSocketConnection(id, adapter);
     final proccesor = EventProcessor(eventCaller, wsConn);
     proccesor.notifyConnected();
-    subscription =  websocket.listen(
+    subscription = websocket.listen(
       proccesor.interceptRawData,
       onDone: () {
         subscription?.cancel();
@@ -38,9 +34,7 @@ class IOConnector {
     );
   }
 
-  void close(){
+  void close() {
     subscription?.cancel();
   }
-
 }
-

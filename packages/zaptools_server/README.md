@@ -85,6 +85,62 @@ The `EventContext` object has the information about the current event, the `Even
 ```
 > Executing `send` or `close` method in `onDisconnected` event it will throw an `Unhandled Error`
 
+## Server-side notifications
+
+`NotificationChannel` implements the Zaptools notification protocol on the server. Every registered connection receives notifications sent to the `*all*` channel (the default when a channel is `null`, empty or whitespace-only). Concrete channels are created dynamically when a client subscribes to them. The notification handlers live in their own `ServerEventBook`, isolated from the application's `EventRegister`.
+
+```dart
+import 'package:zaptools_server/zaptools_server.dart';
+
+final notifications = NotificationChannel();
+final app = ZapServer(
+  port: 8000,
+  path: '/notifications',
+  notificationChannel: notifications,
+);
+
+app.onConnected((context) {
+  print('client connected: ${context.connection.id}');
+});
+
+final server = await app.start();
+
+// Broadcast to every registered connection.
+notifications.notify('*all*', 'Server is up');
+
+// Send only to connections subscribed to "news". Returns the number of
+// successful deliveries; an unknown channel returns 0 and is not created.
+final sent = notifications.notify(
+  'news',
+  {'title': 'Hello'},
+  headers: {'priority': 'high'},
+);
+```
+
+When `notificationChannel` is passed, `ZapServer` automatically registers each connection in the channel, removes it on disconnect and handles the reserved subscription events. It also accepts an optional connection id from the `?id=` query parameter, so clients can connect to `ws://localhost:8000/notifications?id=my-connection`. If you omit `notificationChannel`, `ZapServer` behaves exactly as before.
+
+`dart:io` based frameworks can use `IONotificationConnector` instead of `IOConnector`:
+
+```dart
+final notifications = NotificationChannel();
+
+Future<void> handleNotifications(HttpRequest request) async {
+  final connector = IONotificationConnector(request, notifications);
+  await connector.start();
+}
+```
+
+The server automatically sends a `status` notification with `connected` when a connection is registered and ready to receive subscriptions, and another with `error` (carrying the error as `payload`) when an application event handler throws. Disconnection status (`disconnected`) is synthesized by the client. These statuses are sent through `__zap_notification` using the `NotificationEvent` wire format.
+
+Clients subscribe and unsubscribe by sending the reserved protocol events (normally handled by `ZapNotificationClient`):
+
+```json
+{"eventName": "__zap_subscribe", "payload": {"channel": "news"}}
+{"eventName": "__zap_unsubscribe", "payload": {"channel": "news"}}
+```
+
+This is the same notification protocol implemented by the Python `FastApiNotificationConnector` and `SanicNotificationConnector`, so Dart notification clients can connect to Python notification servers and vice versa.
+
 ### Contributions are wellcome!
 
 #### What's Next?

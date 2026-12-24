@@ -26,7 +26,8 @@ class EventBook {
 }
 
 class StreamEventTranformer {
-  static Stream<EventData> serialize(Stream<dynamic> stream) => stream.map((data) => Validators.convertAndValidate(data));
+  static Stream<EventData> serialize(Stream<dynamic> stream) =>
+      stream.map((data) => Validators.convertAndValidate(data));
 }
 
 class EventInvoker {

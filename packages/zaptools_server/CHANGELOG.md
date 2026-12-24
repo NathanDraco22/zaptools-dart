@@ -1,3 +1,10 @@
+## 0.4.0
+- Added server-side notifications support:
+  - `NotificationChannel` notification hub with dynamic channels, `*all*` broadcasts, subscriptions and error isolation.
+  - `NotificationEvent`, `NotificationType`, `NotificationStatus` and protocol constants.
+  - `IONotificationConnector` for integrating notifications with `dart:io` HTTP servers.
+  - `ZapServer(notificationChannel: ...)` support, including `?id=` connection ids, automatic `connected` status and `error` status when an application handler throws.
+
 ## 0.3.0
 - Updated dependencies
 - BREAKING: require `Dart ^3.5`
